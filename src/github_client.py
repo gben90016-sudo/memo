@@ -1,11 +1,15 @@
-"""GitHub REST API クライアント（メモ Issue 送受信＆Vault 閲覧）。"""
+"""GitHub REST API クライアント（メモ Issue 送受信・画像アップロード＆Vault 閲覧）。"""
 
 from __future__ import annotations
 
+import base64
 import urllib.parse
 from typing import Any
 
 import requests
+
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_EXCLUDED_SEGMENTS = {".obsidian", ".trash", ".git"}
 
 
 class GitHubAPIError(Exception):
@@ -143,6 +147,56 @@ class GitHubMemoClient:
         items = resp.json()
         return items if isinstance(items, list) else []
 
+    def ensure_branch(self, branch: str, base_branch: str = "main") -> None:
+        """対象ブランチが存在しなければ base_branch から作成する。"""
+        encoded_branch = urllib.parse.quote(branch, safe="")
+        try:
+            self._request("GET", f"/repos/{self.repo}/git/ref/heads/{encoded_branch}")
+            return
+        except GitHubAPIError as exc:
+            if exc.status_code != 404:
+                raise
+
+        encoded_base = urllib.parse.quote(base_branch, safe="")
+        base_resp = self._request("GET", f"/repos/{self.repo}/git/ref/heads/{encoded_base}")
+        base_data = base_resp.json()
+        sha = str(base_data["object"]["sha"])
+        self._request(
+            "POST",
+            f"/repos/{self.repo}/git/refs",
+            json_body={"ref": f"refs/heads/{branch}", "sha": sha},
+        )
+
+    def upload_binary_file(
+        self,
+        path: str,
+        content_bytes: bytes,
+        message: str,
+        branch: str = "mobile-uploads",
+    ) -> dict[str, Any]:
+        """指定ブランチへバイナリファイル（画像等）をアップロードする。"""
+        try:
+            self.ensure_branch(branch)
+            encoded_path = urllib.parse.quote(path.lstrip("/"), safe="/")
+            b64_content = base64.b64encode(content_bytes).decode("ascii")
+            resp = self._request(
+                "PUT",
+                f"/repos/{self.repo}/contents/{encoded_path}",
+                json_body={
+                    "message": message,
+                    "content": b64_content,
+                    "branch": branch,
+                },
+            )
+            return resp.json()
+        except GitHubAPIError as exc:
+            if exc.status_code == 403:
+                raise GitHubAPIError(
+                    403,
+                    "写真アップロードには GitHub トークンの `Contents`（目次）権限を **読み取りと書き込み（Read and write）** に設定する必要があります。",
+                ) from exc
+            raise
+
     def list_vault_markdown_files(
         self,
         prefix: str = "vault/",
@@ -159,7 +213,6 @@ class GitHubMemoClient:
         tree = data.get("tree", []) if isinstance(data, dict) else []
 
         prefix_norm = prefix if (not prefix or prefix.endswith("/")) else f"{prefix}/"
-        excluded_segments = {".obsidian", ".trash", ".git"}
 
         files: list[dict[str, str]] = []
         for entry in tree:
@@ -170,7 +223,7 @@ class GitHubMemoClient:
                 continue
             if not path.lower().endswith(".md"):
                 continue
-            if any(seg in excluded_segments for seg in path.split("/")):
+            if any(seg in _EXCLUDED_SEGMENTS for seg in path.split("/")):
                 continue
 
             rel_path = path[len(prefix_norm) :] if prefix_norm else path
@@ -192,6 +245,45 @@ class GitHubMemoClient:
         files.sort(key=lambda item: (item["folder"], item["rel_path"]))
         return files
 
+    def list_vault_image_files(
+        self,
+        prefix: str = "vault/",
+        branch: str = "main",
+    ) -> dict[str, str]:
+        """Git Trees API で Vault 内の画像ファイルの {ファイル名: フルパス} 辞書を取得する。"""
+        encoded_branch = urllib.parse.quote(branch, safe="")
+        resp = self._request(
+            "GET",
+            f"/repos/{self.repo}/git/trees/{encoded_branch}",
+            params={"recursive": "1"},
+        )
+        data = resp.json()
+        tree = data.get("tree", []) if isinstance(data, dict) else []
+
+        prefix_norm = prefix if (not prefix or prefix.endswith("/")) else f"{prefix}/"
+        candidates: list[str] = []
+        for entry in tree:
+            if not isinstance(entry, dict) or entry.get("type") != "blob":
+                continue
+            path = str(entry.get("path", ""))
+            if prefix_norm and not path.startswith(prefix_norm):
+                continue
+            if not path.lower().endswith(_IMAGE_EXTS):
+                continue
+            if any(seg in _EXCLUDED_SEGMENTS for seg in path.split("/")):
+                continue
+            candidates.append(path)
+
+        candidates.sort(
+            key=lambda p: (0 if "/01_画像・添付ファイル/" in p else 1, p)
+        )
+        index: dict[str, str] = {}
+        for path in candidates:
+            filename = path.rsplit("/", 1)[-1]
+            if filename not in index:
+                index[filename] = path
+        return index
+
     def get_file_content(self, path: str, branch: str = "main") -> str:
         """リポジトリ内の指定ファイル内容を UTF-8 テキストとして取得する。"""
         encoded_path = urllib.parse.quote(path.lstrip("/"), safe="/")
@@ -203,3 +295,14 @@ class GitHubMemoClient:
         )
         resp.encoding = "utf-8"
         return resp.text
+
+    def get_file_bytes(self, path: str, branch: str = "main") -> bytes:
+        """リポジトリ内の指定ファイルをバイナリバイト列として取得する。"""
+        encoded_path = urllib.parse.quote(path.lstrip("/"), safe="/")
+        resp = self._request(
+            "GET",
+            f"/repos/{self.repo}/contents/{encoded_path}",
+            params={"ref": branch},
+            accept="application/vnd.github.raw+json",
+        )
+        return resp.content

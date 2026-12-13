@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -14,11 +15,13 @@ def _mock_response(
     status_code: int = 200,
     json_data: Any = None,
     text_data: str = "",
+    content_bytes: bytes = b"",
 ) -> MagicMock:
     resp = MagicMock()
     resp.status_code = status_code
     resp.json.return_value = json_data
     resp.text = text_data
+    resp.content = content_bytes
     return resp
 
 
@@ -59,21 +62,63 @@ def test_list_memo_issues_excludes_pull_requests() -> None:
     assert issues[0]["number"] == 1
 
 
-def test_list_vault_markdown_files_filters_and_parses() -> None:
+def test_ensure_branch_creates_when_missing() -> None:
     session = MagicMock()
-    session.request.return_value = _mock_response(
-        200,
-        {
-            "tree": [
-                {"type": "tree", "path": "vault/10_ノート保管庫"},
-                {"type": "blob", "path": "README.md"},
-                {"type": "blob", "path": "vault/.obsidian/workspace.md"},
-                {"type": "blob", "path": "vault/01_画像・添付ファイル/pic.png"},
-                {"type": "blob", "path": "vault/10_ノート保管庫/サンプルノート.md"},
-                {"type": "blob", "path": "vault/2_殴り書き/2026-12-13_メモ.md"},
-            ]
-        },
-    )
+    session.request.side_effect = [
+        _mock_response(404, {"message": "Not Found"}),
+        _mock_response(200, {"object": {"sha": "abc123"}}),
+        _mock_response(201, {"ref": "refs/heads/mobile-uploads"}),
+    ]
+    client = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session)
+    client.ensure_branch("mobile-uploads")
+
+    assert session.request.call_count == 3
+    post_kwargs = session.request.call_args_list[2].kwargs
+    assert post_kwargs["method"] == "POST"
+    assert post_kwargs["json"] == {"ref": "refs/heads/mobile-uploads", "sha": "abc123"}
+
+
+def test_upload_binary_file_and_403_message() -> None:
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(200, {"ref": "refs/heads/mobile-uploads"}),
+        _mock_response(201, {"content": {"path": "images/test.jpg"}}),
+    ]
+    client = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session)
+    res = client.upload_binary_file("images/test.jpg", b"\xff\xd8\xff", "upload: test")
+
+    assert res["content"]["path"] == "images/test.jpg"
+    put_kwargs = session.request.call_args_list[1].kwargs
+    assert put_kwargs["method"] == "PUT"
+    assert put_kwargs["json"]["content"] == base64.b64encode(b"\xff\xd8\xff").decode("ascii")
+    assert put_kwargs["json"]["branch"] == "mobile-uploads"
+
+    session_403 = MagicMock()
+    session_403.request.side_effect = [
+        _mock_response(200, {"ref": "refs/heads/mobile-uploads"}),
+        _mock_response(403, {"message": "Resource not accessible by personal access token"}),
+    ]
+    client_403 = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session_403)
+    with pytest.raises(GitHubAPIError) as exc_info:
+        client_403.upload_binary_file("images/test.jpg", b"123", "upload: test")
+    assert exc_info.value.status_code == 403
+    assert "Contents" in exc_info.value.message
+
+
+def test_list_vault_markdown_and_image_files() -> None:
+    tree_payload = {
+        "tree": [
+            {"type": "tree", "path": "vault/10_ノート保管庫"},
+            {"type": "blob", "path": "README.md"},
+            {"type": "blob", "path": "vault/.obsidian/workspace.md"},
+            {"type": "blob", "path": "vault/.trash/old.png"},
+            {"type": "blob", "path": "vault/01_画像・添付ファイル/pic.png"},
+            {"type": "blob", "path": "vault/10_ノート保管庫/サンプルノート.md"},
+            {"type": "blob", "path": "vault/2_殴り書き/2026-12-13_メモ.md"},
+        ]
+    }
+    session = MagicMock()
+    session.request.return_value = _mock_response(200, tree_payload)
     client = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session)
     files = client.list_vault_markdown_files()
 
@@ -85,10 +130,13 @@ def test_list_vault_markdown_files_filters_and_parses() -> None:
     assert files[0]["stem"] == "サンプルノート"
     assert files[0]["rel_path"] == "10_ノート保管庫/サンプルノート.md"
 
+    images = client.list_vault_image_files()
+    assert images == {"pic.png": "vault/01_画像・添付ファイル/pic.png"}
 
-def test_get_file_content_encodes_japanese_path_and_sets_raw_header() -> None:
+
+def test_get_file_content_and_bytes() -> None:
     session = MagicMock()
-    resp = _mock_response(200, text_data="# サンプルノート\n内容")
+    resp = _mock_response(200, text_data="# サンプルノート\n内容", content_bytes=b"\x89PNG")
     session.request.return_value = resp
     client = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session)
 
@@ -99,6 +147,10 @@ def test_get_file_content_encodes_japanese_path_and_sets_raw_header() -> None:
     call_kwargs = session.request.call_args.kwargs
     assert "%E3%82%B5%E3%83%B3%E3%83%97%E3%83%AB%E3%83%8E%E3%83%BC%E3%83%88.md" in call_kwargs["url"]
     assert call_kwargs["headers"]["Accept"] == "application/vnd.github.raw+json"
+
+    raw_bytes = client.get_file_bytes("images/test.png", branch="mobile-uploads")
+    assert raw_bytes == b"\x89PNG"
+    assert session.request.call_args.kwargs["params"] == {"ref": "mobile-uploads"}
 
 
 @pytest.mark.parametrize("status_code", [401, 403, 404])

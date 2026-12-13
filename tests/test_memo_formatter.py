@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
@@ -10,6 +10,8 @@ from src.config import load_config, verify_password
 from src.memo_formatter import (
     build_issue_body,
     build_issue_title,
+    extract_attached_images,
+    extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
     split_frontmatter,
@@ -22,6 +24,13 @@ def test_build_issue_title_normal_and_with_tag() -> None:
         build_issue_title("サンプル企業Aの製品構成を調べる", tags=["半導体", "銘柄メモ"])
         == "[半導体] サンプル企業Aの製品構成を調べる"
     )
+
+
+def test_build_issue_title_photo_only_and_empty_error() -> None:
+    assert build_issue_title("", image_count=1) == "写真メモ"
+    assert build_issue_title("   ", tags=["ToDo・予定"], image_count=3) == "[ToDo・予定] 写真メモ (3枚)"
+    with pytest.raises(ValueError):
+        build_issue_title("   \n  ", image_count=0)
 
 
 def test_build_issue_title_truncates_long_text() -> None:
@@ -42,18 +51,37 @@ def test_build_issue_title_url_handling() -> None:
     )
 
 
-def test_build_issue_title_rejects_empty() -> None:
-    with pytest.raises(ValueError):
-        build_issue_title("   \n  ")
-
-
-def test_build_issue_body_includes_metadata_and_jst() -> None:
+def test_build_issue_body_includes_metadata_images_and_jst() -> None:
     dt = datetime(2026, 12, 13, 14, 5, tzinfo=timezone.utc)  # JST 23:05
-    body = build_issue_body("技術メモの整理", tags=["半導体", "メモ"], now_jst=dt)
+    body = build_issue_body(
+        "技術メモの整理",
+        tags=["半導体", "メモ"],
+        image_paths=["images/2026-12-13_230500_a1b2.jpg"],
+        now_jst=dt,
+    )
     assert body.startswith("技術メモの整理\n\n---\n")
     assert "- タグ: 半導体, メモ" in body
+    assert "- 添付画像: `images/2026-12-13_230500_a1b2.jpg` (branch: `mobile-uploads`)" in body
     assert "- 送信元: Vault Chat Memo (スマホWebアプリ)" in body
     assert "- 送信日時 (JST): 2026-12-13 23:05" in body
+
+    image_only_body = build_issue_body("", image_paths=["images/sample.png"], now_jst=dt)
+    assert image_only_body.startswith("（画像メモ）\n\n---\n")
+
+
+def test_extract_attached_and_embedded_images() -> None:
+    issue_body = (
+        "メモ本文\n\n---\n"
+        "- 添付画像: `images/2026-12-13_230500_a1b2.jpg` (branch: `mobile-uploads`)\n"
+        "- 添付画像: `images/2026-12-13_230501_c3d4.png` (branch: `mobile-uploads`)\n"
+    )
+    assert extract_attached_images(issue_body) == [
+        ("images/2026-12-13_230500_a1b2.jpg", "mobile-uploads"),
+        ("images/2026-12-13_230501_c3d4.png", "mobile-uploads"),
+    ]
+
+    md = "画像 ![[photo_1.jpg|300]] と ![[diagram.png]] とリンク [[ノートA]]、重複 ![[photo_1.jpg]]"
+    assert extract_embedded_images(md) == ["photo_1.jpg", "diagram.png"]
 
 
 def test_split_frontmatter() -> None:

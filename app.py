@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 
 from src.config import AppConfig, load_config, verify_password
 from src.github_client import GitHubAPIError, GitHubMemoClient
+from src.image_utils import ALLOWED_IMAGE_EXTENSIONS, build_upload_image_path, prepare_image_for_upload
 from src.memo_formatter import (
     DEFAULT_QUICK_TAGS,
+    MOBILE_UPLOADS_BRANCH,
     build_issue_body,
     build_issue_title,
+    extract_attached_images,
+    extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
     split_frontmatter,
@@ -58,17 +64,31 @@ def fetch_vault_files(repo: str, _token: str) -> list[dict[str, str]]:
     return client.list_vault_markdown_files(prefix="vault/", branch="main")
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_vault_image_index(repo: str, _token: str) -> dict[str, str]:
+    client = GitHubMemoClient(token=_token, repo=repo)
+    return client.list_vault_image_files(prefix="vault/", branch="main")
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_note_content(repo: str, path: str, _token: str) -> str:
     client = GitHubMemoClient(token=_token, repo=repo)
     return client.get_file_content(path=path, branch="main")
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_binary_file(repo: str, path: str, branch: str, _token: str) -> bytes:
+    client = GitHubMemoClient(token=_token, repo=repo)
+    return client.get_file_bytes(path=path, branch=branch)
+
+
 def _clear_all_caches() -> None:
     fetch_memo_issues.clear()
     fetch_issue_comments.clear()
     fetch_vault_files.clear()
+    fetch_vault_image_index.clear()
     fetch_note_content.clear()
+    fetch_binary_file.clear()
 
 
 def _render_auth_gate(config: AppConfig) -> None:
@@ -134,9 +154,9 @@ def _render_sidebar(config: AppConfig) -> None:
         st.markdown(
             """
             **💻 PCへの取り込み方法**
-            1. この画面から音声入力やメモを送信（🟡 PC取込待ち）
+            1. この画面から音声入力・メモ・写真を送信（🟡 PC取込待ち）
             2. PC で Antigravity を開き「**スマホメモ取り込んで**」と送信
-            3. 清書・`[[ウィキリンク]]` 付与されて PC の Obsidian へ保存され、こちらにも **✅ PC反映済** として戻ります
+            3. 本日のデイリーノート（`2_殴り書き/YYYY-MM-DD.md`）の「適当メモ」「今日のToDo・予定」に整理され、写真も添付されます
             """
         )
 
@@ -183,6 +203,16 @@ def _select_tags() -> list[str]:
     )
 
 
+def _render_attached_images(config: AppConfig, body: str) -> None:
+    attached = extract_attached_images(body)
+    for img_path, img_branch in attached:
+        try:
+            img_bytes = fetch_binary_file(config.github_repo, img_path, img_branch, config.github_token)
+            st.image(img_bytes, caption=Path(img_path).name, width=320)
+        except GitHubAPIError:
+            st.caption(f"📷 添付画像: `{img_path}`（取得不可）")
+
+
 def _render_chat_mode(config: AppConfig) -> None:
     if "last_sent_msg" in st.session_state:
         st.success(st.session_state.pop("last_sent_msg"))
@@ -205,7 +235,7 @@ def _render_chat_mode(config: AppConfig) -> None:
     visible_chrono = list(reversed(visible_desc))
 
     if not visible_chrono:
-        st.info("まだ送信されたメモはありません。下の入力欄から音声入力やメモを送ってみましょう！")
+        st.info("まだ送信されたメモはありません。下の入力欄からメモや写真を送ってみましょう！")
     else:
         recent_threshold = max(0, len(visible_chrono) - 5)
         for idx, issue in enumerate(visible_chrono):
@@ -222,6 +252,7 @@ def _render_chat_mode(config: AppConfig) -> None:
                 st.markdown(f"**{title}**")
                 if body:
                     st.markdown(body)
+                _render_attached_images(config, body)
 
             if state == "closed" and comments_count > 0:
                 if idx >= recent_threshold:
@@ -250,16 +281,43 @@ def _render_chat_mode(config: AppConfig) -> None:
                             st.session_state[report_key] = True
                             st.rerun()
 
-    prompt = st.chat_input("音声入力やメモ・URLを送信...")
+    prompt = st.chat_input(
+        "音声入力・メモ・URL・写真を送信...",
+        accept_file="multiple",
+        file_type=list(ALLOWED_IMAGE_EXTENSIONS),
+    )
     if prompt is not None:
+        raw_text = prompt if isinstance(prompt, str) else str(getattr(prompt, "text", "") or "")
+        raw_files = [] if isinstance(prompt, str) else list(getattr(prompt, "files", []) or [])
+
         try:
-            title = build_issue_title(prompt, selected_tags)
-            body = build_issue_body(prompt, selected_tags)
             client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
+            uploaded_paths: list[str] = []
+            for uploaded in raw_files:
+                prepared_bytes, ext = prepare_image_for_upload(uploaded.getvalue(), uploaded.name)
+                upload_path = build_upload_image_path(ext)
+                client.upload_binary_file(
+                    path=upload_path,
+                    content_bytes=prepared_bytes,
+                    message=f"upload: {upload_path}",
+                    branch=MOBILE_UPLOADS_BRANCH,
+                )
+                uploaded_paths.append(upload_path)
+
+            title = build_issue_title(raw_text, selected_tags, image_count=len(uploaded_paths))
+            body = build_issue_body(
+                raw_text,
+                selected_tags,
+                image_paths=uploaded_paths,
+                image_branch=MOBILE_UPLOADS_BRANCH,
+            )
             created = client.create_memo_issue(title=title, body=body)
             fetch_memo_issues.clear()
             issue_num = created.get("number", "")
-            st.session_state["last_sent_msg"] = f"メモ #{issue_num} を GitHub へ送信しました（PC で自動取込待ち）。"
+            img_note = f"（写真 {len(uploaded_paths)}枚添付）" if uploaded_paths else ""
+            st.session_state["last_sent_msg"] = (
+                f"メモ #{issue_num} {img_note}を GitHub へ送信しました（PC で自動取込待ち）。"
+            )
             st.rerun()
         except ValueError as exc:
             st.warning(str(exc))
@@ -308,7 +366,7 @@ def _render_vault_viewer(config: AppConfig) -> None:
     with col_q:
         search_query = st.text_input(
             "🔍 ノート検索",
-            placeholder="銘柄・キーワード...",
+            placeholder="キーワード...",
             key="note_search_query",
         ).strip().lower()
 
@@ -359,6 +417,31 @@ def _render_vault_viewer(config: AppConfig) -> None:
         st.markdown(body)
     else:
         st.info("このノートはまだ中身が空（0バイトの種ノート）です。")
+
+    embedded_images = extract_embedded_images(raw_content)
+    if embedded_images:
+        try:
+            image_index = fetch_vault_image_index(config.github_repo, config.github_token)
+        except GitHubAPIError:
+            image_index = {}
+
+        matched_images = []
+        for img_ref in embedded_images:
+            name_only = Path(img_ref).name
+            if img_ref in image_index:
+                matched_images.append((name_only, image_index[img_ref]))
+            elif name_only in image_index:
+                matched_images.append((name_only, image_index[name_only]))
+
+        if matched_images:
+            st.divider()
+            st.markdown("**🖼️ ノート内の添付画像**")
+            for caption, repo_img_path in matched_images:
+                try:
+                    img_bytes = fetch_binary_file(config.github_repo, repo_img_path, "main", config.github_token)
+                    st.image(img_bytes, caption=caption, use_container_width=True)
+                except GitHubAPIError:
+                    st.caption(f"📷 `{caption}` を読み込めませんでした。")
 
     wikilinks = extract_wikilinks(raw_content)
     if wikilinks:
