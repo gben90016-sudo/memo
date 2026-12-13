@@ -1,0 +1,19 @@
+[project]
+name = "vault-chat-memo"
+version = "0.1.0"
+description = "スマホからGitHub経由でObsidian Vaultへチャット風にメモ送信＆ノート閲覧ができるWebアプリ"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit>=1.40.0",
+    "requests>=2.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
