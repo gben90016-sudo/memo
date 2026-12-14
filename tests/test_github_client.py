@@ -162,3 +162,49 @@ def test_error_responses_raise_github_api_error(status_code: int) -> None:
     with pytest.raises(GitHubAPIError) as exc_info:
         client.list_memo_issues()
     assert exc_info.value.status_code == status_code
+
+
+def test_cancel_and_reopen_memo_issue() -> None:
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(200, {"number": 5, "state": "closed", "state_reason": "not_planned"}),
+        _mock_response(200, {"number": 5, "state": "open", "state_reason": "reopened"}),
+    ]
+    client = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session)
+
+    canceled = client.cancel_memo_issue(5)
+    assert canceled["state_reason"] == "not_planned"
+    cancel_kwargs = session.request.call_args_list[0].kwargs
+    assert cancel_kwargs["method"] == "PATCH"
+    assert cancel_kwargs["url"] == "https://api.github.com/repos/owner/repo/issues/5"
+    assert cancel_kwargs["json"] == {"state": "closed", "state_reason": "not_planned"}
+
+    reopened = client.reopen_memo_issue(5)
+    assert reopened["state"] == "open"
+    reopen_kwargs = session.request.call_args_list[1].kwargs
+    assert reopen_kwargs["method"] == "PATCH"
+    assert reopen_kwargs["json"] == {"state": "open", "state_reason": "reopened"}
+
+
+def test_delete_file_behavior_and_main_branch_guard() -> None:
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(200, {"sha": "sha_abc"}),
+        _mock_response(200, {"commit": {"sha": "del_123"}}),
+        _mock_response(404, {"message": "Not Found"}),
+    ]
+    client = GitHubMemoClient(token="tok_123", repo="owner/repo", session=session)
+
+    assert client.delete_file("images/sample.png", "cancel: remove image", branch="mobile-uploads") is True
+    del_kwargs = session.request.call_args_list[1].kwargs
+    assert del_kwargs["method"] == "DELETE"
+    assert del_kwargs["json"] == {
+        "message": "cancel: remove image",
+        "sha": "sha_abc",
+        "branch": "mobile-uploads",
+    }
+
+    assert client.delete_file("images/missing.png", "cancel", branch="mobile-uploads") is False
+
+    with pytest.raises(ValueError):
+        client.delete_file("vault/note.md", "bad", branch="main")

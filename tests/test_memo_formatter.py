@@ -14,6 +14,7 @@ from src.memo_formatter import (
     extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
+    is_canceled_issue,
     split_frontmatter,
 )
 
@@ -128,3 +129,9 @@ def test_config_and_password_verification() -> None:
         allow_gh_cli=False,
     )
     assert cfg_with_repo.github_repo == "owner/vault-repo"
+
+
+def test_is_canceled_issue() -> None:
+    assert is_canceled_issue({"state": "open", "state_reason": None}) is False
+    assert is_canceled_issue({"state": "closed", "state_reason": "completed"}) is False
+    assert is_canceled_issue({"state": "closed", "state_reason": "not_planned"}) is True

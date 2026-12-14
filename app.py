@@ -18,6 +18,7 @@ from src.memo_formatter import (
     extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
+    is_canceled_issue,
     split_frontmatter,
 )
 
@@ -145,6 +146,8 @@ def _render_sidebar(config: AppConfig) -> None:
             _clear_all_caches()
             st.rerun()
 
+        st.toggle("🚫 取り消し済みメモも表示", value=False, key="show_canceled_issues")
+
         if config.app_password and st.session_state.get("authenticated", False):
             if st.button("🔒 ロック（ログアウト）", use_container_width=True):
                 st.session_state["authenticated"] = False
@@ -225,13 +228,18 @@ def _render_chat_mode(config: AppConfig) -> None:
         st.error(exc.message)
         issues = []
 
+    show_canceled = bool(st.session_state.get("show_canceled_issues", False))
+    canceled_count = sum(1 for item in issues if is_canceled_issue(item))
+    filtered_issues = issues if show_canceled else [item for item in issues if not is_canceled_issue(item)]
+
     col1, col2 = st.columns([2, 1])
     with col1:
-        st.caption(f"受信箱の履歴（全 {len(issues)} 件）")
+        hidden_note = f"（取り消し済 {canceled_count} 件非表示）" if canceled_count > 0 and not show_canceled else ""
+        st.caption(f"受信箱の履歴（{len(filtered_issues)} 件）{hidden_note}")
     with col2:
         show_all = st.toggle("全件表示", value=False, key="show_all_issues")
 
-    visible_desc = issues if show_all else issues[:15]
+    visible_desc = filtered_issues if show_all else filtered_issues[:15]
     visible_chrono = list(reversed(visible_desc))
 
     if not visible_chrono:
@@ -241,7 +249,13 @@ def _render_chat_mode(config: AppConfig) -> None:
         for idx, issue in enumerate(visible_chrono):
             number = issue.get("number", 0)
             state = issue.get("state", "open")
-            badge = "🟡 PC取込待ち" if state == "open" else "✅ PC反映済"
+            canceled = is_canceled_issue(issue)
+            if state == "open":
+                badge = "🟡 PC取込待ち"
+            elif canceled:
+                badge = "🚫 取り消し済"
+            else:
+                badge = "✅ PC反映済"
             created_str = format_jst_timestamp(str(issue.get("created_at", "")))
             title = str(issue.get("title", "(無題)"))
             body = str(issue.get("body") or "").strip()
@@ -252,9 +266,56 @@ def _render_chat_mode(config: AppConfig) -> None:
                 st.markdown(f"**{title}**")
                 if body:
                     st.markdown(body)
-                _render_attached_images(config, body)
+                if not canceled:
+                    _render_attached_images(config, body)
 
-            if state == "closed" and comments_count > 0:
+                if state == "open":
+                    confirm_key = f"confirm_cancel_{number}"
+                    if st.session_state.get(confirm_key, False):
+                        st.warning("このメモの送信を取り消しますか？（PCへは取り込まれず、添付写真も削除されます）")
+                        c_yes, c_no = st.columns(2)
+                        with c_yes:
+                            if st.button("✅ 取り消す", key=f"btn_confirm_cancel_{number}", type="primary", use_container_width=True):
+                                try:
+                                    client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
+                                    client.cancel_memo_issue(int(number))
+                                    for img_path, img_branch in extract_attached_images(body):
+                                        if img_branch == MOBILE_UPLOADS_BRANCH:
+                                            try:
+                                                client.delete_file(
+                                                    path=img_path,
+                                                    message=f"cancel: remove {img_path}",
+                                                    branch=img_branch,
+                                                )
+                                            except GitHubAPIError:
+                                                pass
+                                    st.session_state.pop(confirm_key, None)
+                                    fetch_memo_issues.clear()
+                                    fetch_binary_file.clear()
+                                    st.session_state["last_sent_msg"] = f"メモ #{number} の送信を取り消しました。"
+                                    st.rerun()
+                                except GitHubAPIError as exc:
+                                    st.error(f"取り消しに失敗しました: {exc.message}")
+                        with c_no:
+                            if st.button("やめる", key=f"btn_abort_cancel_{number}", use_container_width=True):
+                                st.session_state.pop(confirm_key, None)
+                                st.rerun()
+                    else:
+                        if st.button("🗑️ 送信を取り消す", key=f"btn_cancel_{number}"):
+                            st.session_state[confirm_key] = True
+                            st.rerun()
+                elif canceled:
+                    if st.button("↩️ 取り込み待ちに戻す", key=f"btn_reopen_{number}"):
+                        try:
+                            client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
+                            client.reopen_memo_issue(int(number))
+                            fetch_memo_issues.clear()
+                            st.session_state["last_sent_msg"] = f"メモ #{number} を取り込み待ちに戻しました。"
+                            st.rerun()
+                        except GitHubAPIError as exc:
+                            st.error(f"復元に失敗しました: {exc.message}")
+
+            if state == "closed" and not canceled and comments_count > 0:
                 if idx >= recent_threshold:
                     try:
                         comments = fetch_issue_comments(config.github_repo, int(number), config.github_token)

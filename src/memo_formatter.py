@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from urllib.parse import urlparse
 
 DEFAULT_QUICK_TAGS: list[str] = [
@@ -186,3 +187,8 @@ def format_jst_timestamp(iso_str: str) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(JST).strftime("%Y/%m/%d %H:%M")
+
+
+def is_canceled_issue(issue: dict[str, Any]) -> bool:
+    """送信取り消し（state='closed' かつ state_reason='not_planned'）された Issue か判定する。"""
+    return issue.get("state") == "closed" and issue.get("state_reason") == "not_planned"

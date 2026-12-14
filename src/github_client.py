@@ -147,6 +147,58 @@ class GitHubMemoClient:
         items = resp.json()
         return items if isinstance(items, list) else []
 
+    def cancel_memo_issue(self, issue_number: int) -> dict[str, Any]:
+        """PC取込待ちのメモ Issue を送信取り消し（not_planned でクローズ）にする。"""
+        resp = self._request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/{issue_number}",
+            json_body={"state": "closed", "state_reason": "not_planned"},
+        )
+        return resp.json()
+
+    def reopen_memo_issue(self, issue_number: int) -> dict[str, Any]:
+        """取り消し済みのメモ Issue を PC取込待ち（open）に戻す。"""
+        resp = self._request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/{issue_number}",
+            json_body={"state": "open", "state_reason": "reopened"},
+        )
+        return resp.json()
+
+    def delete_file(
+        self,
+        path: str,
+        message: str,
+        branch: str = "mobile-uploads",
+    ) -> bool:
+        """指定ブランチ上のファイルを削除する（main ブランチの削除は禁止）。"""
+        if branch.strip() == "main":
+            raise ValueError("main ブランチのファイルは削除できません。")
+
+        encoded_path = urllib.parse.quote(path.lstrip("/"), safe="/")
+        try:
+            meta_resp = self._request(
+                "GET",
+                f"/repos/{self.repo}/contents/{encoded_path}",
+                params={"ref": branch},
+            )
+        except GitHubAPIError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+
+        meta = meta_resp.json()
+        sha = str(meta.get("sha", "")) if isinstance(meta, dict) else ""
+        if not sha:
+            return False
+
+        self._request(
+            "DELETE",
+            f"/repos/{self.repo}/contents/{encoded_path}",
+            json_body={"message": message, "sha": sha, "branch": branch},
+        )
+        return True
+
     def ensure_branch(self, branch: str, base_branch: str = "main") -> None:
         """対象ブランチが存在しなければ base_branch から作成する。"""
         encoded_branch = urllib.parse.quote(branch, safe="")
