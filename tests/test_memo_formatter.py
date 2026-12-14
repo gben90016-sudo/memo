@@ -11,6 +11,7 @@ from src.memo_formatter import (
     build_issue_body,
     build_issue_title,
     extract_attached_images,
+    extract_display_memo,
     extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
@@ -135,3 +136,21 @@ def test_is_canceled_issue() -> None:
     assert is_canceled_issue({"state": "open", "state_reason": None}) is False
     assert is_canceled_issue({"state": "closed", "state_reason": "completed"}) is False
     assert is_canceled_issue({"state": "closed", "state_reason": "not_planned"}) is True
+
+
+def test_extract_display_memo() -> None:
+    dt = datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc)
+    full_body = build_issue_body(
+        "見出し\n---\nメモ本体の区切り線",
+        tags=["半導体"],
+        image_paths=["images/2026-12-14_100000_ab12.png"],
+        now_jst=dt,
+    )
+    assert extract_display_memo(full_body, fallback_title="[半導体] 見出し", has_images=True) == (
+        "見出し\n---\nメモ本体の区切り線"
+    )
+
+    image_only = build_issue_body("", image_paths=["images/2026-12-14_100000_ab12.png"], now_jst=dt)
+    assert extract_display_memo(image_only, fallback_title="写真メモ", has_images=True) == ""
+
+    assert extract_display_memo("", fallback_title="タイトルのみ", has_images=False) == "タイトルのみ"

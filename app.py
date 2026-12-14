@@ -15,6 +15,7 @@ from src.memo_formatter import (
     build_issue_body,
     build_issue_title,
     extract_attached_images,
+    extract_display_memo,
     extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
@@ -211,7 +212,7 @@ def _render_attached_images(config: AppConfig, body: str) -> None:
     for img_path, img_branch in attached:
         try:
             img_bytes = fetch_binary_file(config.github_repo, img_path, img_branch, config.github_token)
-            st.image(img_bytes, caption=Path(img_path).name, width=320)
+            st.image(img_bytes, width=320)
         except GitHubAPIError:
             st.caption(f"📷 添付画像: `{img_path}`（取得不可）")
 
@@ -261,11 +262,17 @@ def _render_chat_mode(config: AppConfig) -> None:
             body = str(issue.get("body") or "").strip()
             comments_count = int(issue.get("comments", 0) or 0)
 
+            has_visible_images = (not canceled) and bool(extract_attached_images(body))
+            display_text = extract_display_memo(
+                body,
+                fallback_title=title,
+                has_images=has_visible_images,
+            )
+
             with st.chat_message("user"):
                 st.caption(f"#{number} ・ {badge} ・ {created_str}")
-                st.markdown(f"**{title}**")
-                if body:
-                    st.markdown(body)
+                if display_text:
+                    st.markdown(display_text)
                 if not canceled:
                     _render_attached_images(config, body)
 

@@ -192,3 +192,38 @@ def format_jst_timestamp(iso_str: str) -> str:
 def is_canceled_issue(issue: dict[str, Any]) -> bool:
     """送信取り消し（state='closed' かつ state_reason='not_planned'）された Issue か判定する。"""
     return issue.get("state") == "closed" and issue.get("state_reason") == "not_planned"
+
+
+_META_LINE_PREFIXES = (
+    "- タグ:",
+    "- 添付画像:",
+    "- 送信元:",
+    "- 送信日時 (JST):",
+)
+
+
+def extract_display_memo(
+    issue_body: str,
+    fallback_title: str = "",
+    has_images: bool = False,
+) -> str:
+    """チャット表示用に Issue 本文から自動付与メタデータを除いたメモ本文を取り出す。"""
+    normalized = (issue_body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    content = normalized
+
+    sep = "\n---\n"
+    sep_idx = normalized.rfind(sep)
+    if sep_idx != -1:
+        tail = normalized[sep_idx + len(sep) :].strip()
+        tail_lines = [line.strip() for line in tail.splitlines() if line.strip()]
+        if tail_lines and all(
+            any(line.startswith(prefix) for prefix in _META_LINE_PREFIXES)
+            for line in tail_lines
+        ):
+            content = normalized[:sep_idx].strip()
+
+    if content == "（画像メモ）" and has_images:
+        return ""
+    if not content and not has_images:
+        return fallback_title.strip()
+    return content
