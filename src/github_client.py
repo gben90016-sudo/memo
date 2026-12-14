@@ -49,6 +49,7 @@ class GitHubMemoClient:
             "Accept": accept,
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "vault-chat-memo",
+            "Cache-Control": "no-cache",
         }
 
     def _handle_error(self, resp: requests.Response) -> None:

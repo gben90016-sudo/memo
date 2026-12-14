@@ -10,12 +10,14 @@ from src.config import load_config, verify_password
 from src.memo_formatter import (
     build_issue_body,
     build_issue_title,
+    count_pending_issues,
     extract_attached_images,
     extract_display_memo,
     extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
     is_canceled_issue,
+    merge_issues,
     split_frontmatter,
 )
 
@@ -154,3 +156,22 @@ def test_extract_display_memo() -> None:
     assert extract_display_memo(image_only, fallback_title="写真メモ", has_images=True) == ""
 
     assert extract_display_memo("", fallback_title="タイトルのみ", has_images=False) == "タイトルのみ"
+
+
+def test_count_pending_and_merge_issues() -> None:
+    all_issues = [
+        {"number": 2, "state": "closed", "state_reason": "completed"},
+        {"number": 1, "state": "closed", "state_reason": "not_planned"},
+    ]
+    open_issues = [
+        {"number": 10, "state": "open", "title": "未取込A"},
+    ]
+    optimistic_issues = [
+        {"number": 10, "state": "closed", "title": "古いローカル状態"},
+        {"number": 11, "state": "open", "title": "送信直後B"},
+    ]
+
+    merged = merge_issues(all_issues, open_issues=open_issues, optimistic_issues=optimistic_issues)
+    assert [item["number"] for item in merged] == [11, 10, 2, 1]
+    assert merged[1]["state"] == "open"
+    assert count_pending_issues(merged) == 2

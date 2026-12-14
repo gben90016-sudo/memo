@@ -227,3 +227,34 @@ def extract_display_memo(
     if not content and not has_images:
         return fallback_title.strip()
     return content
+
+
+def count_pending_issues(issues: list[dict[str, Any]]) -> int:
+    """PC取込待ち（state='open'）のメモ件数を返す。"""
+    return sum(1 for item in issues if item.get("state") == "open")
+
+
+def merge_issues(
+    all_issues: list[dict[str, Any]],
+    open_issues: list[dict[str, Any]] | None = None,
+    optimistic_issues: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """全件・未取込・送信直後の一時リストを number で重複排除し降順で統合する。"""
+    merged: dict[int, dict[str, Any]] = {}
+
+    for item in optimistic_issues or []:
+        num = item.get("number")
+        if num is not None:
+            merged[int(num)] = item
+
+    for item in open_issues or []:
+        num = item.get("number")
+        if num is not None:
+            merged[int(num)] = item
+
+    for item in all_issues:
+        num = item.get("number")
+        if num is not None:
+            merged[int(num)] = item
+
+    return sorted(merged.values(), key=lambda x: int(x.get("number") or 0), reverse=True)

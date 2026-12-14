@@ -14,12 +14,14 @@ from src.memo_formatter import (
     MOBILE_UPLOADS_BRANCH,
     build_issue_body,
     build_issue_title,
+    count_pending_issues,
     extract_attached_images,
     extract_display_memo,
     extract_embedded_images,
     extract_wikilinks,
     format_jst_timestamp,
     is_canceled_issue,
+    merge_issues,
     split_frontmatter,
 )
 
@@ -54,6 +56,12 @@ def fetch_memo_issues(repo: str, _token: str) -> list[dict]:
     return client.list_memo_issues(state="all", per_page=50, label="mobile-memo")
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_open_memo_issues(repo: str, _token: str) -> list[dict]:
+    client = GitHubMemoClient(token=_token, repo=repo)
+    return client.list_memo_issues(state="open", per_page=100, label="mobile-memo")
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_issue_comments(repo: str, issue_number: int, _token: str) -> list[dict]:
     client = GitHubMemoClient(token=_token, repo=repo)
@@ -86,11 +94,37 @@ def fetch_binary_file(repo: str, path: str, branch: str, _token: str) -> bytes:
 
 def _clear_all_caches() -> None:
     fetch_memo_issues.clear()
+    fetch_open_memo_issues.clear()
     fetch_issue_comments.clear()
     fetch_vault_files.clear()
     fetch_vault_image_index.clear()
     fetch_note_content.clear()
     fetch_binary_file.clear()
+
+
+def _load_merged_issues(config: AppConfig) -> tuple[list[dict], str | None]:
+    """サーバー側の全件・未取込一覧と直前送信メモを統合して返す。"""
+    try:
+        all_issues = fetch_memo_issues(config.github_repo, config.github_token)
+        open_issues = fetch_open_memo_issues(config.github_repo, config.github_token)
+    except GitHubAPIError as exc:
+        optimistic = list(st.session_state.get("optimistic_issues", []))
+        return merge_issues([], None, optimistic), exc.message
+
+    server_numbers = {
+        int(item["number"])
+        for item in (all_issues + open_issues)
+        if item.get("number") is not None
+    }
+    optimistic = list(st.session_state.get("optimistic_issues", []))
+    remaining_optimistic = [
+        item
+        for item in optimistic
+        if item.get("number") is not None and int(item["number"]) not in server_numbers
+    ]
+    st.session_state["optimistic_issues"] = remaining_optimistic
+
+    return merge_issues(all_issues, open_issues, remaining_optimistic), None
 
 
 def _render_auth_gate(config: AppConfig) -> None:
@@ -144,6 +178,7 @@ def _render_sidebar(config: AppConfig) -> None:
             st.info("ローカル開発モードで起動中")
 
         if st.button("🔄 最新データを再取得", use_container_width=True):
+            st.session_state.pop("optimistic_issues", None)
             _clear_all_caches()
             st.rerun()
 
@@ -217,17 +252,18 @@ def _render_attached_images(config: AppConfig, body: str) -> None:
             st.caption(f"📷 添付画像: `{img_path}`（取得不可）")
 
 
-def _render_chat_mode(config: AppConfig) -> None:
+def _render_chat_mode(
+    config: AppConfig,
+    issues: list[dict],
+    load_error: str | None = None,
+) -> None:
     if "last_sent_msg" in st.session_state:
         st.success(st.session_state.pop("last_sent_msg"))
 
     selected_tags = _select_tags()
 
-    try:
-        issues = fetch_memo_issues(config.github_repo, config.github_token)
-    except GitHubAPIError as exc:
-        st.error(exc.message)
-        issues = []
+    if load_error:
+        st.error(load_error)
 
     show_canceled = bool(st.session_state.get("show_canceled_issues", False))
     canceled_count = sum(1 for item in issues if is_canceled_issue(item))
@@ -297,8 +333,12 @@ def _render_chat_mode(config: AppConfig) -> None:
                                             except GitHubAPIError:
                                                 pass
                                     st.session_state.pop(confirm_key, None)
-                                    fetch_memo_issues.clear()
-                                    fetch_binary_file.clear()
+                                    st.session_state["optimistic_issues"] = [
+                                        item
+                                        for item in st.session_state.get("optimistic_issues", [])
+                                        if int(item.get("number") or 0) != int(number)
+                                    ]
+                                    _clear_all_caches()
                                     st.session_state["last_sent_msg"] = f"メモ #{number} の送信を取り消しました。"
                                     st.rerun()
                                 except GitHubAPIError as exc:
@@ -316,7 +356,7 @@ def _render_chat_mode(config: AppConfig) -> None:
                         try:
                             client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
                             client.reopen_memo_issue(int(number))
-                            fetch_memo_issues.clear()
+                            _clear_all_caches()
                             st.session_state["last_sent_msg"] = f"メモ #{number} を取り込み待ちに戻しました。"
                             st.rerun()
                         except GitHubAPIError as exc:
@@ -380,7 +420,10 @@ def _render_chat_mode(config: AppConfig) -> None:
                 image_branch=MOBILE_UPLOADS_BRANCH,
             )
             created = client.create_memo_issue(title=title, body=body)
-            fetch_memo_issues.clear()
+            optimistic = list(st.session_state.get("optimistic_issues", []))
+            optimistic.append(created)
+            st.session_state["optimistic_issues"] = optimistic
+            _clear_all_caches()
             issue_num = created.get("number", "")
             img_note = f"（写真 {len(uploaded_paths)}枚添付）" if uploaded_paths else ""
             st.session_state["last_sent_msg"] = (
@@ -538,10 +581,25 @@ def main() -> None:
     _render_sidebar(config)
 
     st.title("💬 Vault Chat Memo")
+
+    merged_issues, load_err = _load_merged_issues(config)
+    pending_count = count_pending_issues(merged_issues)
+    col_status, col_refresh = st.columns([3, 1], vertical_alignment="center")
+    with col_status:
+        if pending_count > 0:
+            st.info(f"🟡 PC未取込のメモ：**{pending_count} 件**")
+        else:
+            st.success("✅ PC未取込のメモ：**0 件**")
+    with col_refresh:
+        if st.button("🔄 更新", key="top_refresh_btn", use_container_width=True):
+            st.session_state.pop("optimistic_issues", None)
+            _clear_all_caches()
+            st.rerun()
+
     mode = _select_mode()
 
     if mode == "💬 メモ送信":
-        _render_chat_mode(config)
+        _render_chat_mode(config, merged_issues, load_err)
     else:
         _render_vault_viewer(config)
 

@@ -39,6 +39,7 @@ def test_create_memo_issue_posts_expected_payload() -> None:
     assert call_kwargs["method"] == "POST"
     assert call_kwargs["url"] == "https://api.github.com/repos/owner/repo/issues"
     assert call_kwargs["headers"]["Authorization"] == "Bearer tok_123"
+    assert call_kwargs["headers"]["Cache-Control"] == "no-cache"
     assert call_kwargs["json"] == {
         "title": "[半導体] メモ",
         "body": "本文",
