@@ -127,6 +127,84 @@ def _load_merged_issues(config: AppConfig) -> tuple[list[dict], str | None]:
     return merge_issues(all_issues, open_issues, remaining_optimistic), None
 
 
+def _get_pending_issues(issues: list[dict]) -> list[dict]:
+    """PC未取込（state='open'）のメモを新しい順のまま抽出する。"""
+    return [item for item in issues if item.get("state") == "open"]
+
+
+def _format_pending_preview(issue: dict, max_len: int = 36) -> str:
+    """未取込メモの1行プレビュー文字列を生成する。"""
+    title = str(issue.get("title") or "").strip()
+    body = str(issue.get("body") or "").strip()
+    has_images = bool(extract_attached_images(body))
+    raw_text = extract_display_memo(
+        body,
+        fallback_title=title,
+        has_images=has_images,
+    )
+    single_line = " ".join(raw_text.split())
+    if not single_line:
+        preview = "📷 写真メモ" if has_images else "(無題)"
+    else:
+        preview = single_line
+
+    if max_len > 1 and len(preview) > max_len:
+        return preview[: max_len - 1] + "…"
+    return preview
+
+
+def _render_pending_bottom_bar(pending_issues: list[dict]) -> None:
+    """未取込メモがあるときのみ画面下部へ固定バーを表示する。"""
+    pending_count = len(pending_issues)
+    if pending_count <= 0:
+        return
+
+    target = st.bottom if hasattr(st, "bottom") else st
+    with target:
+        with st.container(
+            border=True,
+            horizontal=True,
+            vertical_alignment="center",
+            horizontal_alignment="distribute",
+            gap="xsmall",
+            wrap=False,
+            key="pending_sticky_bar",
+        ):
+            st.badge(
+                f"PC未取込 {pending_count}件",
+                icon=":material/schedule:",
+                color="orange",
+            )
+            with st.container(
+                horizontal=True,
+                vertical_alignment="center",
+                gap="xsmall",
+                width="content",
+                wrap=False,
+            ):
+                with st.popover("一覧", icon=":material/list:", key="pending_list_popover"):
+                    st.markdown(f"**PC未取込のメモ（{pending_count} 件）**")
+                    st.caption("PC で Antigravity に「スマホメモ取り込んで」と送ると取り込まれます。")
+                    for item in pending_issues[:10]:
+                        num = item.get("number", 0)
+                        created_str = format_jst_timestamp(str(item.get("created_at", "")))
+                        preview = _format_pending_preview(item)
+                        ts_part = f"（{created_str}）" if created_str else ""
+                        st.markdown(f"- **#{num}**{ts_part} {preview}")
+                    if pending_count > 10:
+                        st.caption(f"ほか {pending_count - 10} 件の未取込メモがあります。")
+
+                if st.button(
+                    "",
+                    icon=":material/refresh:",
+                    key="bottom_refresh_btn",
+                    help="未取込メモの状況を最新化",
+                ):
+                    st.session_state.pop("optimistic_issues", None)
+                    _clear_all_caches()
+                    st.rerun()
+
+
 def _render_auth_gate(config: AppConfig) -> None:
     """アクセス制御および必須設定チェックを行う。"""
     if not config.app_password and not config.local_dev_mode:
@@ -142,7 +220,7 @@ def _render_auth_gate(config: AppConfig) -> None:
         st.caption("スマホ専用メモ＆Obsidianビューア")
         with st.form("login_form", clear_on_submit=False):
             pw = st.text_input("アクセスPIN / パスワード", type="password", placeholder="パスワードを入力")
-            submitted = st.form_submit_button("ロック解除", use_container_width=True, type="primary")
+            submitted = st.form_submit_button("ロック解除", width="stretch", type="primary")
         if submitted:
             if verify_password(pw, config.app_password):
                 st.session_state["authenticated"] = True
@@ -177,7 +255,7 @@ def _render_sidebar(config: AppConfig) -> None:
         if config.local_dev_mode:
             st.info("ローカル開発モードで起動中")
 
-        if st.button("🔄 最新データを再取得", use_container_width=True):
+        if st.button("🔄 最新データを再取得", width="stretch"):
             st.session_state.pop("optimistic_issues", None)
             _clear_all_caches()
             st.rerun()
@@ -185,7 +263,7 @@ def _render_sidebar(config: AppConfig) -> None:
         st.toggle("🚫 取り消し済みメモも表示", value=False, key="show_canceled_issues")
 
         if config.app_password and st.session_state.get("authenticated", False):
-            if st.button("🔒 ロック（ログアウト）", use_container_width=True):
+            if st.button("🔒 ロック（ログアウト）", width="stretch"):
                 st.session_state["authenticated"] = False
                 st.rerun()
 
@@ -247,7 +325,7 @@ def _render_attached_images(config: AppConfig, body: str) -> None:
     for img_path, img_branch in attached:
         try:
             img_bytes = fetch_binary_file(config.github_repo, img_path, img_branch, config.github_token)
-            st.image(img_bytes, width=320)
+            st.image(img_bytes, width=320, alt=f"メモ添付画像: {Path(img_path).name}")
         except GitHubAPIError:
             st.caption(f"📷 添付画像: `{img_path}`（取得不可）")
 
@@ -318,7 +396,7 @@ def _render_chat_mode(
                         st.warning("このメモの送信を取り消しますか？（PCへは取り込まれず、添付写真も削除されます）")
                         c_yes, c_no = st.columns(2)
                         with c_yes:
-                            if st.button("✅ 取り消す", key=f"btn_confirm_cancel_{number}", type="primary", use_container_width=True):
+                            if st.button("✅ 取り消す", key=f"btn_confirm_cancel_{number}", type="primary", width="stretch"):
                                 try:
                                     client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
                                     client.cancel_memo_issue(int(number))
@@ -344,7 +422,7 @@ def _render_chat_mode(
                                 except GitHubAPIError as exc:
                                     st.error(f"取り消しに失敗しました: {exc.message}")
                         with c_no:
-                            if st.button("やめる", key=f"btn_abort_cancel_{number}", use_container_width=True):
+                            if st.button("やめる", key=f"btn_abort_cancel_{number}", width="stretch"):
                                 st.session_state.pop(confirm_key, None)
                                 st.rerun()
                     else:
@@ -391,6 +469,7 @@ def _render_chat_mode(
 
     prompt = st.chat_input(
         "音声入力・メモ・URL・写真を送信...",
+        key="memo_chat_input",
         accept_file="multiple",
         file_type=list(ALLOWED_IMAGE_EXTENSIONS),
     )
@@ -550,7 +629,7 @@ def _render_vault_viewer(config: AppConfig) -> None:
             for caption, repo_img_path in matched_images:
                 try:
                     img_bytes = fetch_binary_file(config.github_repo, repo_img_path, "main", config.github_token)
-                    st.image(img_bytes, caption=caption, use_container_width=True)
+                    st.image(img_bytes, caption=caption, width="stretch", alt=f"ノート内の画像: {caption}")
                 except GitHubAPIError:
                     st.caption(f"📷 `{caption}` を読み込めませんでした。")
 
@@ -566,7 +645,7 @@ def _render_vault_viewer(config: AppConfig) -> None:
             cols = st.columns(min(3, len(resolved)))
             for idx, (link_name, target_path) in enumerate(resolved):
                 with cols[idx % len(cols)]:
-                    if st.button(f"📄 {link_name}", key=f"jump_{selected_path}_{idx}", use_container_width=True):
+                    if st.button(f"📄 {link_name}", key=f"jump_{selected_path}_{idx}", width="stretch"):
                         st.session_state["note_folder_filter"] = "すべて"
                         st.session_state["note_search_query"] = ""
                         st.session_state["selected_note_path"] = target_path
@@ -583,18 +662,21 @@ def main() -> None:
     st.title("💬 Vault Chat Memo")
 
     merged_issues, load_err = _load_merged_issues(config)
+    pending_issues = _get_pending_issues(merged_issues)
     pending_count = count_pending_issues(merged_issues)
     col_status, col_refresh = st.columns([3, 1], vertical_alignment="center")
     with col_status:
         if pending_count > 0:
-            st.info(f"🟡 PC未取込のメモ：**{pending_count} 件**")
+            st.warning(f"PC未取込のメモ：**{pending_count} 件**", icon=":material/schedule:")
         else:
-            st.success("✅ PC未取込のメモ：**0 件**")
+            st.success("PC未取込のメモ：**0 件**", icon=":material/check_circle:")
     with col_refresh:
-        if st.button("🔄 更新", key="top_refresh_btn", use_container_width=True):
+        if st.button("🔄 更新", key="top_refresh_btn", width="stretch"):
             st.session_state.pop("optimistic_issues", None)
             _clear_all_caches()
             st.rerun()
+
+    _render_pending_bottom_bar(pending_issues)
 
     mode = _select_mode()
 
