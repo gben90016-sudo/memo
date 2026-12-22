@@ -41,9 +41,15 @@ def _mocked_app(
     open_issues: list[dict[str, Any]],
     app_password: str = "",
     local_dev_mode: bool = True,
-) -> Iterator[AppTest]:
+) -> Iterator[tuple[AppTest, dict[str, list[Any]]]]:
     st.cache_data.clear()
+    st.cache_resource.clear()
     png_bytes = _make_dummy_png_bytes()
+    call_log: dict[str, list[Any]] = {
+        "list_calls": [],
+        "binary_calls": [],
+        "comment_calls": [],
+    }
 
     class FakeGitHubMemoClient:
         def __init__(self, token: str, repo: str, **_: Any) -> None:
@@ -56,12 +62,14 @@ def _mocked_app(
             per_page: int = 30,
             label: str = "mobile-memo",
         ) -> list[dict[str, Any]]:
+            call_log["list_calls"].append(state)
             if state == "open":
                 return list(open_issues)
             return list(all_issues)
 
         def list_issue_comments(self, issue_number: int) -> list[dict[str, Any]]:
-            return []
+            call_log["comment_calls"].append(issue_number)
+            return [{"body": f"Issue #{issue_number} を反映しました。"}]
 
         def list_vault_markdown_files(
             self,
@@ -89,6 +97,7 @@ def _mocked_app(
             return "# サンプルノート\n\n閲覧モードのテスト本文です。"
 
         def get_file_bytes(self, path: str, branch: str = "main") -> bytes:
+            call_log["binary_calls"].append((path, branch))
             return png_bytes
 
     fake_config = AppConfig(
@@ -103,7 +112,7 @@ def _mocked_app(
         patch("src.config.load_config", return_value=fake_config),
         patch("src.github_client.GitHubMemoClient", FakeGitHubMemoClient),
     ):
-        yield AppTest.from_file(APP_PATH, default_timeout=10)
+        yield AppTest.from_file(APP_PATH, default_timeout=10), call_log
 
 
 def _sample_pending_issues() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -132,23 +141,32 @@ def _sample_pending_issues() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
         "title": "反映済みメモ",
         "body": _make_memo_body("反映済み本文"),
         "created_at": "2026-12-14T12:00:00Z",
-        "comments": 0,
+        "comments": 1,
     }
     return [open_102, open_101, closed_100], [open_102, open_101]
 
 
-def test_pending_bottom_bar_visible_in_chat_mode_and_refreshable() -> None:
+def test_pending_only_default_lightweight_fetch_and_bottom_bar() -> None:
     all_issues, open_issues = _sample_pending_issues()
 
     with _mocked_app(
         repo="owner/vault-ui-chat",
         all_issues=all_issues,
         open_issues=open_issues,
-    ) as at:
+    ) as (at, call_log):
         at.run()
         assert not at.exception
 
+        # 初期表示は未取込 (state='open') の1回のみ・画像/コメント取得は0回
+        assert call_log["list_calls"] == ["open"]
+        assert call_log["binary_calls"] == []
+        assert call_log["comment_calls"] == []
+
         assert any("PC未取込のメモ：**2 件**" in w.value for w in at.main.warning)
+        main_captions = "\n".join(c.value for c in at.main.caption)
+        assert "#102" in main_captions
+        assert "#101" in main_captions
+        assert "#100" not in main_captions
 
         bottom_bar = at.get_by_key("pending_sticky_bar")
         assert bottom_bar is not None
@@ -170,6 +188,54 @@ def test_pending_bottom_bar_visible_in_chat_mode_and_refreshable() -> None:
         assert any("PC未取込 2件" in md.value for md in at.bottom.markdown)
 
 
+def test_show_ingested_toggle_loads_closed_issues_and_reports() -> None:
+    all_issues, open_issues = _sample_pending_issues()
+
+    with _mocked_app(
+        repo="owner/vault-ui-history",
+        all_issues=all_issues,
+        open_issues=open_issues,
+    ) as (at, call_log):
+        at.run()
+        assert not at.exception
+        assert "all" not in call_log["list_calls"]
+
+        at.toggle(key="show_ingested_issues").set_value(True).run()
+        assert not at.exception
+        assert "all" in call_log["list_calls"]
+        assert call_log["comment_calls"] == []
+
+        main_captions = "\n".join(c.value for c in at.main.caption)
+        assert "#100" in main_captions
+        assert at.get_by_key("report_exp_100") is not None
+
+        at.session_state["report_exp_100"] = True
+        at.run()
+        assert not at.exception
+        assert call_log["comment_calls"] == [100]
+        main_md = "\n".join(md.value for md in at.main.markdown)
+        assert "Issue #100 を反映しました。" in main_md
+
+
+def test_attached_image_lazy_loads_only_when_expander_opened() -> None:
+    all_issues, open_issues = _sample_pending_issues()
+
+    with _mocked_app(
+        repo="owner/vault-ui-lazy-img",
+        all_issues=all_issues,
+        open_issues=open_issues,
+    ) as (at, call_log):
+        at.run()
+        assert not at.exception
+        assert call_log["binary_calls"] == []
+        assert at.get_by_key("img_exp_101") is not None
+
+        at.session_state["img_exp_101"] = True
+        at.run()
+        assert not at.exception
+        assert call_log["binary_calls"] == [("images/2026-12-15_100000_ab12.png", "mobile-uploads")]
+
+
 def test_pending_bottom_bar_remains_visible_in_vault_viewer_mode() -> None:
     all_issues, open_issues = _sample_pending_issues()
 
@@ -177,7 +243,7 @@ def test_pending_bottom_bar_remains_visible_in_vault_viewer_mode() -> None:
         repo="owner/vault-ui-viewer",
         all_issues=all_issues,
         open_issues=open_issues,
-    ) as at:
+    ) as (at, _):
         at.run()
         assert not at.exception
 
@@ -209,10 +275,11 @@ def test_pending_bottom_bar_hidden_when_zero_pending() -> None:
         repo="owner/vault-ui-zero",
         all_issues=closed_only,
         open_issues=[],
-    ) as at:
+    ) as (at, _):
         at.run()
         assert not at.exception
         assert any("PC未取込のメモ：**0 件**" in s.value for s in at.main.success)
+        assert any("未取込のメモはありません。" in info.value for info in at.main.info)
 
         bottom_button_keys = [b.key for b in at.bottom.button]
         assert "bottom_refresh_btn" not in bottom_button_keys
@@ -243,7 +310,7 @@ def test_pending_popover_truncates_after_ten_items() -> None:
         repo="owner/vault-ui-many",
         all_issues=open_issues,
         open_issues=open_issues,
-    ) as at:
+    ) as (at, _):
         at.run()
         assert not at.exception
         assert any("PC未取込 12件" in md.value for md in at.bottom.markdown)
@@ -260,18 +327,18 @@ def test_pending_popover_truncates_after_ten_items() -> None:
         )
 
 
-def test_pending_bottom_bar_not_shown_before_authentication() -> None:
+def test_password_gate_removed_even_when_app_password_is_set() -> None:
     all_issues, open_issues = _sample_pending_issues()
 
     with _mocked_app(
-        repo="owner/vault-ui-auth",
+        repo="owner/vault-ui-no-auth",
         all_issues=all_issues,
         open_issues=open_issues,
         app_password="secret-password",
         local_dev_mode=False,
-    ) as at:
+    ) as (at, _):
         at.run()
         assert not at.exception
-        assert len(at.main.text_input) == 1
-        assert [b.key for b in at.bottom.button] == []
-        assert not any("PC未取込" in md.value for md in at.bottom.markdown)
+        assert len(at.main.text_input) == 0
+        assert len(at.bottom.chat_input) == 1
+        assert any("PC未取込のメモ：**2 件**" in w.value for w in at.main.warning)

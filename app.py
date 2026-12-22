@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
+from typing import Any
 
+import requests
 import streamlit as st
 
-from src.config import AppConfig, load_config, verify_password
+from src.config import AppConfig, load_config
 from src.github_client import GitHubAPIError, GitHubMemoClient
 from src.image_utils import ALLOWED_IMAGE_EXTENSIONS, build_upload_image_path, prepare_image_for_upload
 from src.memo_formatter import (
@@ -14,7 +17,6 @@ from src.memo_formatter import (
     MOBILE_UPLOADS_BRANCH,
     build_issue_body,
     build_issue_title,
-    count_pending_issues,
     extract_attached_images,
     extract_display_memo,
     extract_embedded_images,
@@ -24,6 +26,8 @@ from src.memo_formatter import (
     merge_issues,
     split_frontmatter,
 )
+
+OPTIMISTIC_TTL_SECONDS = 30.0
 
 st.set_page_config(
     page_title="Vault Chat Memo",
@@ -50,51 +54,69 @@ st.markdown(
 )
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_resource
+def _get_http_session() -> requests.Session:
+    """GitHub API 通信用の HTTP コネクションプールを共有する。"""
+    return requests.Session()
+
+
+def _create_client(config: AppConfig) -> GitHubMemoClient:
+    return GitHubMemoClient(
+        token=config.github_token,
+        repo=config.github_repo,
+        session=_get_http_session(),
+    )
+
+
+@st.cache_data(ttl=60, show_spinner=False, refresh_mode="background")
 def fetch_memo_issues(repo: str, _token: str) -> list[dict]:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.list_memo_issues(state="all", per_page=50, label="mobile-memo")
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False, refresh_mode="background")
 def fetch_open_memo_issues(repo: str, _token: str) -> list[dict]:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.list_memo_issues(state="open", per_page=100, label="mobile-memo")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_issue_comments(repo: str, issue_number: int, _token: str) -> list[dict]:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.list_issue_comments(issue_number=issue_number)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_vault_files(repo: str, _token: str) -> list[dict[str, str]]:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.list_vault_markdown_files(prefix="vault/", branch="main")
 
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_vault_image_index(repo: str, _token: str) -> dict[str, str]:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.list_vault_image_files(prefix="vault/", branch="main")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_note_content(repo: str, path: str, _token: str) -> str:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.get_file_content(path=path, branch="main")
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=600, max_entries=100, show_spinner=False)
 def fetch_binary_file(repo: str, path: str, branch: str, _token: str) -> bytes:
-    client = GitHubMemoClient(token=_token, repo=repo)
+    client = GitHubMemoClient(token=_token, repo=repo, session=_get_http_session())
     return client.get_file_bytes(path=path, branch=branch)
 
 
-def _clear_all_caches() -> None:
+def _clear_issue_caches() -> None:
     fetch_memo_issues.clear()
     fetch_open_memo_issues.clear()
+
+
+def _clear_all_caches() -> None:
+    _clear_issue_caches()
     fetch_issue_comments.clear()
     fetch_vault_files.clear()
     fetch_vault_image_index.clear()
@@ -102,25 +124,40 @@ def _clear_all_caches() -> None:
     fetch_binary_file.clear()
 
 
-def _load_merged_issues(config: AppConfig) -> tuple[list[dict], str | None]:
-    """サーバー側の全件・未取込一覧と直前送信メモを統合して返す。"""
+def _load_issues(
+    config: AppConfig,
+    *,
+    include_closed: bool = False,
+) -> tuple[list[dict], str | None]:
+    """未取込一覧（必要時のみ全件一覧）と期限内の直前送信メモを統合して返す。"""
+    now = time.monotonic()
+    optimistic = list(st.session_state.get("optimistic_issues", []))
+    live_optimistic = [
+        item
+        for item in optimistic
+        if item.get("number") is not None and now < float(item.get("_optimistic_until", 0.0))
+    ]
+
     try:
-        all_issues = fetch_memo_issues(config.github_repo, config.github_token)
         open_issues = fetch_open_memo_issues(config.github_repo, config.github_token)
+        all_issues = (
+            fetch_memo_issues(config.github_repo, config.github_token)
+            if include_closed
+            else []
+        )
     except GitHubAPIError as exc:
-        optimistic = list(st.session_state.get("optimistic_issues", []))
-        return merge_issues([], None, optimistic), exc.message
+        st.session_state["optimistic_issues"] = live_optimistic
+        return merge_issues([], None, live_optimistic), exc.message
 
     server_numbers = {
         int(item["number"])
         for item in (all_issues + open_issues)
         if item.get("number") is not None
     }
-    optimistic = list(st.session_state.get("optimistic_issues", []))
     remaining_optimistic = [
         item
-        for item in optimistic
-        if item.get("number") is not None and int(item["number"]) not in server_numbers
+        for item in live_optimistic
+        if int(item["number"]) not in server_numbers
     ]
     st.session_state["optimistic_issues"] = remaining_optimistic
 
@@ -153,82 +190,75 @@ def _format_pending_preview(issue: dict, max_len: int = 36) -> str:
     return preview
 
 
-def _render_pending_bottom_bar(pending_issues: list[dict]) -> None:
-    """未取込メモがあるときのみ画面下部へ固定バーを表示する。"""
+def _render_top_status(slot: Any, pending_count: int) -> None:
+    """上部ステータス行（未取込件数と更新ボタン）を予約スロットへ描画する。"""
+    with slot:
+        col_status, col_refresh = st.columns([3, 1], vertical_alignment="center")
+        with col_status:
+            if pending_count > 0:
+                st.warning(f"PC未取込のメモ：**{pending_count} 件**", icon=":material/schedule:")
+            else:
+                st.success("PC未取込のメモ：**0 件**", icon=":material/check_circle:")
+        with col_refresh:
+            if st.button("🔄 更新", key="top_refresh_btn", width="stretch"):
+                st.session_state.pop("optimistic_issues", None)
+                _clear_all_caches()
+                st.rerun()
+
+
+def _render_pending_bottom_bar(slot: Any, pending_issues: list[dict]) -> None:
+    """未取込メモがあるときのみ画面下部の予約スロットへ固定バーを表示する。"""
     pending_count = len(pending_issues)
     if pending_count <= 0:
+        slot.empty()
         return
 
-    target = st.bottom if hasattr(st, "bottom") else st
-    with target:
+    with slot.container(
+        border=True,
+        horizontal=True,
+        vertical_alignment="center",
+        horizontal_alignment="distribute",
+        gap="xsmall",
+        wrap=False,
+        key="pending_sticky_bar",
+    ):
+        st.badge(
+            f"PC未取込 {pending_count}件",
+            icon=":material/schedule:",
+            color="orange",
+        )
         with st.container(
-            border=True,
             horizontal=True,
             vertical_alignment="center",
-            horizontal_alignment="distribute",
             gap="xsmall",
+            width="content",
             wrap=False,
-            key="pending_sticky_bar",
         ):
-            st.badge(
-                f"PC未取込 {pending_count}件",
-                icon=":material/schedule:",
-                color="orange",
-            )
-            with st.container(
-                horizontal=True,
-                vertical_alignment="center",
-                gap="xsmall",
-                width="content",
-                wrap=False,
+            with st.popover("一覧", icon=":material/list:", key="pending_list_popover"):
+                st.markdown(f"**PC未取込のメモ（{pending_count} 件）**")
+                st.caption("PC で Antigravity に「スマホメモ取り込んで」と送ると取り込まれます。")
+                for item in pending_issues[:10]:
+                    num = item.get("number", 0)
+                    created_str = format_jst_timestamp(str(item.get("created_at", "")))
+                    preview = _format_pending_preview(item)
+                    ts_part = f"（{created_str}）" if created_str else ""
+                    st.markdown(f"- **#{num}**{ts_part} {preview}")
+                if pending_count > 10:
+                    st.caption(f"ほか {pending_count - 10} 件の未取込メモがあります。")
+
+            if st.button(
+                "",
+                icon=":material/refresh:",
+                key="bottom_refresh_btn",
+                help="未取込メモの状況を最新化",
             ):
-                with st.popover("一覧", icon=":material/list:", key="pending_list_popover"):
-                    st.markdown(f"**PC未取込のメモ（{pending_count} 件）**")
-                    st.caption("PC で Antigravity に「スマホメモ取り込んで」と送ると取り込まれます。")
-                    for item in pending_issues[:10]:
-                        num = item.get("number", 0)
-                        created_str = format_jst_timestamp(str(item.get("created_at", "")))
-                        preview = _format_pending_preview(item)
-                        ts_part = f"（{created_str}）" if created_str else ""
-                        st.markdown(f"- **#{num}**{ts_part} {preview}")
-                    if pending_count > 10:
-                        st.caption(f"ほか {pending_count - 10} 件の未取込メモがあります。")
-
-                if st.button(
-                    "",
-                    icon=":material/refresh:",
-                    key="bottom_refresh_btn",
-                    help="未取込メモの状況を最新化",
-                ):
-                    st.session_state.pop("optimistic_issues", None)
-                    _clear_all_caches()
-                    st.rerun()
-
-
-def _render_auth_gate(config: AppConfig) -> None:
-    """アクセス制御および必須設定チェックを行う。"""
-    if not config.app_password and not config.local_dev_mode:
-        st.error("セキュリティ保護のため、Streamlit Secrets に `APP_PASSWORD` を設定してください。")
-        st.info(
-            "クラウド公開時は第三者からの閲覧・書き込みを防ぐため、`APP_PASSWORD` の設定が必須です。\n\n"
-            "ローカル開発時のみ `start_local.ps1`（`LOCAL_DEV_MODE=1`）でパスワード省略起動できます。"
-        )
-        st.stop()
-
-    if config.app_password and not st.session_state.get("authenticated", False):
-        st.title("🔒 Vault Chat Memo")
-        st.caption("スマホ専用メモ＆Obsidianビューア")
-        with st.form("login_form", clear_on_submit=False):
-            pw = st.text_input("アクセスPIN / パスワード", type="password", placeholder="パスワードを入力")
-            submitted = st.form_submit_button("ロック解除", width="stretch", type="primary")
-        if submitted:
-            if verify_password(pw, config.app_password):
-                st.session_state["authenticated"] = True
+                st.session_state.pop("optimistic_issues", None)
+                _clear_all_caches()
                 st.rerun()
-            else:
-                st.error("パスワードが正しくありません。")
-        st.stop()
 
+
+def _check_required_config(config: AppConfig) -> None:
+    """必須 GitHub 接続設定のみを確認する（パスワード画面は廃止済み）。"""
     if not config.github_token or not config.github_repo:
         missing = []
         if not config.github_token:
@@ -241,7 +271,6 @@ def _render_auth_gate(config: AppConfig) -> None:
             "```toml\n"
             'GITHUB_TOKEN = "github_pat_..."\n'
             'GITHUB_REPO = "your-username/your-vault-repo"\n'
-            'APP_PASSWORD = "任意のパスワード"\n'
             "```"
         )
         st.stop()
@@ -261,11 +290,6 @@ def _render_sidebar(config: AppConfig) -> None:
             st.rerun()
 
         st.toggle("🚫 取り消し済みメモも表示", value=False, key="show_canceled_issues")
-
-        if config.app_password and st.session_state.get("authenticated", False):
-            if st.button("🔒 ロック（ログアウト）", width="stretch"):
-                st.session_state["authenticated"] = False
-                st.rerun()
 
         st.divider()
         st.markdown(
@@ -320,8 +344,7 @@ def _select_tags() -> list[str]:
     )
 
 
-def _render_attached_images(config: AppConfig, body: str) -> None:
-    attached = extract_attached_images(body)
+def _render_attached_images(config: AppConfig, attached: list[tuple[str, str]]) -> None:
     for img_path, img_branch in attached:
         try:
             img_bytes = fetch_binary_file(config.github_repo, img_path, img_branch, config.github_token)
@@ -330,189 +353,201 @@ def _render_attached_images(config: AppConfig, body: str) -> None:
             st.caption(f"📷 添付画像: `{img_path}`（取得不可）")
 
 
-def _render_chat_mode(
+def _handle_chat_submit(config: AppConfig, prompt: Any, selected_tags: list[str]) -> None:
+    """送信されたテキスト・画像を GitHub へ登録して即時反映する。"""
+    raw_text = prompt if isinstance(prompt, str) else str(getattr(prompt, "text", "") or "")
+    raw_files = [] if isinstance(prompt, str) else list(getattr(prompt, "files", []) or [])
+
+    try:
+        client = _create_client(config)
+        uploaded_paths: list[str] = []
+        for uploaded in raw_files:
+            prepared_bytes, ext = prepare_image_for_upload(uploaded.getvalue(), uploaded.name)
+            upload_path = build_upload_image_path(ext)
+            client.upload_binary_file(
+                path=upload_path,
+                content_bytes=prepared_bytes,
+                message=f"upload: {upload_path}",
+                branch=MOBILE_UPLOADS_BRANCH,
+            )
+            uploaded_paths.append(upload_path)
+
+        title = build_issue_title(raw_text, selected_tags, image_count=len(uploaded_paths))
+        body = build_issue_body(
+            raw_text,
+            selected_tags,
+            image_paths=uploaded_paths,
+            image_branch=MOBILE_UPLOADS_BRANCH,
+        )
+        created = client.create_memo_issue(title=title, body=body)
+        optimistic = list(st.session_state.get("optimistic_issues", []))
+        optimistic.append(
+            {
+                **created,
+                "_optimistic_until": time.monotonic() + OPTIMISTIC_TTL_SECONDS,
+            }
+        )
+        st.session_state["optimistic_issues"] = optimistic
+        _clear_issue_caches()
+        issue_num = created.get("number", "")
+        img_note = f"（写真 {len(uploaded_paths)}枚添付）" if uploaded_paths else ""
+        st.session_state["last_sent_msg"] = (
+            f"メモ #{issue_num} {img_note}を GitHub へ送信しました（PC で自動取込待ち）。"
+        )
+        st.rerun()
+    except ValueError as exc:
+        st.warning(str(exc))
+    except GitHubAPIError as exc:
+        st.error(f"送信に失敗しました: {exc.message}")
+
+
+def _render_chat_history(
     config: AppConfig,
     issues: list[dict],
     load_error: str | None = None,
+    *,
+    show_ingested: bool = False,
+    show_canceled: bool = False,
+    caption_slot: Any = None,
 ) -> None:
-    if "last_sent_msg" in st.session_state:
-        st.success(st.session_state.pop("last_sent_msg"))
-
-    selected_tags = _select_tags()
-
     if load_error:
         st.error(load_error)
 
-    show_canceled = bool(st.session_state.get("show_canceled_issues", False))
-    canceled_count = sum(1 for item in issues if is_canceled_issue(item))
-    filtered_issues = issues if show_canceled else [item for item in issues if not is_canceled_issue(item)]
+    history_mode = show_ingested or show_canceled
+    filtered_issues = [
+        item
+        for item in issues
+        if item.get("state") == "open"
+        or (is_canceled_issue(item) and show_canceled)
+        or (item.get("state") == "closed" and not is_canceled_issue(item) and show_ingested)
+    ]
 
-    col1, col2 = st.columns([2, 1])
-    with col1:
-        hidden_note = f"（取り消し済 {canceled_count} 件非表示）" if canceled_count > 0 and not show_canceled else ""
-        st.caption(f"受信箱の履歴（{len(filtered_issues)} 件）{hidden_note}")
-    with col2:
+    if caption_slot is not None:
+        if history_mode:
+            caption_slot.caption(f"受信箱の履歴（{len(filtered_issues)} 件）")
+        else:
+            caption_slot.caption(f"PC取込待ち（{len(filtered_issues)} 件）")
+
+    show_all = False
+    if history_mode and len(filtered_issues) > 15:
         show_all = st.toggle("全件表示", value=False, key="show_all_issues")
 
-    visible_desc = filtered_issues if show_all else filtered_issues[:15]
+    visible_desc = filtered_issues if (not history_mode or show_all) else filtered_issues[:15]
     visible_chrono = list(reversed(visible_desc))
 
     if not visible_chrono:
-        st.info("まだ送信されたメモはありません。下の入力欄からメモや写真を送ってみましょう！")
-    else:
-        recent_threshold = max(0, len(visible_chrono) - 5)
-        for idx, issue in enumerate(visible_chrono):
-            number = issue.get("number", 0)
-            state = issue.get("state", "open")
-            canceled = is_canceled_issue(issue)
+        if history_mode:
+            st.info("表示対象のメモはありません。")
+        else:
+            st.info("未取込のメモはありません。下の入力欄からすぐ送信できます！")
+        return
+
+    for issue in visible_chrono:
+        number = issue.get("number", 0)
+        state = issue.get("state", "open")
+        canceled = is_canceled_issue(issue)
+        if state == "open":
+            badge = "🟡 PC取込待ち"
+        elif canceled:
+            badge = "🚫 取り消し済"
+        else:
+            badge = "✅ PC反映済"
+        created_str = format_jst_timestamp(str(issue.get("created_at", "")))
+        title = str(issue.get("title", "(無題)"))
+        body = str(issue.get("body") or "").strip()
+        comments_count = int(issue.get("comments", 0) or 0)
+
+        attached_images = [] if canceled else extract_attached_images(body)
+        display_text = extract_display_memo(
+            body,
+            fallback_title=title,
+            has_images=bool(attached_images),
+        )
+
+        with st.chat_message("user"):
+            st.caption(f"#{number} ・ {badge} ・ {created_str}")
+            if display_text:
+                st.markdown(display_text)
+            if attached_images:
+                img_exp = st.expander(
+                    f"添付写真を表示（{len(attached_images)}枚）",
+                    icon=":material/image:",
+                    type="compact",
+                    on_change="rerun",
+                    key=f"img_exp_{number}",
+                )
+                if img_exp.open:
+                    with img_exp:
+                        _render_attached_images(config, attached_images)
+
             if state == "open":
-                badge = "🟡 PC取込待ち"
-            elif canceled:
-                badge = "🚫 取り消し済"
-            else:
-                badge = "✅ PC反映済"
-            created_str = format_jst_timestamp(str(issue.get("created_at", "")))
-            title = str(issue.get("title", "(無題)"))
-            body = str(issue.get("body") or "").strip()
-            comments_count = int(issue.get("comments", 0) or 0)
-
-            has_visible_images = (not canceled) and bool(extract_attached_images(body))
-            display_text = extract_display_memo(
-                body,
-                fallback_title=title,
-                has_images=has_visible_images,
-            )
-
-            with st.chat_message("user"):
-                st.caption(f"#{number} ・ {badge} ・ {created_str}")
-                if display_text:
-                    st.markdown(display_text)
-                if not canceled:
-                    _render_attached_images(config, body)
-
-                if state == "open":
-                    confirm_key = f"confirm_cancel_{number}"
-                    if st.session_state.get(confirm_key, False):
-                        st.warning("このメモの送信を取り消しますか？（PCへは取り込まれず、添付写真も削除されます）")
-                        c_yes, c_no = st.columns(2)
-                        with c_yes:
-                            if st.button("✅ 取り消す", key=f"btn_confirm_cancel_{number}", type="primary", width="stretch"):
-                                try:
-                                    client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
-                                    client.cancel_memo_issue(int(number))
-                                    for img_path, img_branch in extract_attached_images(body):
-                                        if img_branch == MOBILE_UPLOADS_BRANCH:
-                                            try:
-                                                client.delete_file(
-                                                    path=img_path,
-                                                    message=f"cancel: remove {img_path}",
-                                                    branch=img_branch,
-                                                )
-                                            except GitHubAPIError:
-                                                pass
-                                    st.session_state.pop(confirm_key, None)
-                                    st.session_state["optimistic_issues"] = [
-                                        item
-                                        for item in st.session_state.get("optimistic_issues", [])
-                                        if int(item.get("number") or 0) != int(number)
-                                    ]
-                                    _clear_all_caches()
-                                    st.session_state["last_sent_msg"] = f"メモ #{number} の送信を取り消しました。"
-                                    st.rerun()
-                                except GitHubAPIError as exc:
-                                    st.error(f"取り消しに失敗しました: {exc.message}")
-                        with c_no:
-                            if st.button("やめる", key=f"btn_abort_cancel_{number}", width="stretch"):
+                confirm_key = f"confirm_cancel_{number}"
+                if st.session_state.get(confirm_key, False):
+                    st.warning("このメモの送信を取り消しますか？（PCへは取り込まれず、添付写真も削除されます）")
+                    c_yes, c_no = st.columns(2)
+                    with c_yes:
+                        if st.button("✅ 取り消す", key=f"btn_confirm_cancel_{number}", type="primary", width="stretch"):
+                            try:
+                                client = _create_client(config)
+                                client.cancel_memo_issue(int(number))
+                                for img_path, img_branch in attached_images:
+                                    if img_branch == MOBILE_UPLOADS_BRANCH:
+                                        try:
+                                            client.delete_file(
+                                                path=img_path,
+                                                message=f"cancel: remove {img_path}",
+                                                branch=img_branch,
+                                            )
+                                        except GitHubAPIError:
+                                            pass
                                 st.session_state.pop(confirm_key, None)
+                                st.session_state["optimistic_issues"] = [
+                                    item
+                                    for item in st.session_state.get("optimistic_issues", [])
+                                    if int(item.get("number") or 0) != int(number)
+                                ]
+                                _clear_issue_caches()
+                                st.session_state["last_sent_msg"] = f"メモ #{number} の送信を取り消しました。"
                                 st.rerun()
-                    else:
-                        if st.button("🗑️ 送信を取り消す", key=f"btn_cancel_{number}"):
-                            st.session_state[confirm_key] = True
+                            except GitHubAPIError as exc:
+                                st.error(f"取り消しに失敗しました: {exc.message}")
+                    with c_no:
+                        if st.button("やめる", key=f"btn_abort_cancel_{number}", width="stretch"):
+                            st.session_state.pop(confirm_key, None)
                             st.rerun()
-                elif canceled:
-                    if st.button("↩️ 取り込み待ちに戻す", key=f"btn_reopen_{number}"):
-                        try:
-                            client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
-                            client.reopen_memo_issue(int(number))
-                            _clear_all_caches()
-                            st.session_state["last_sent_msg"] = f"メモ #{number} を取り込み待ちに戻しました。"
-                            st.rerun()
-                        except GitHubAPIError as exc:
-                            st.error(f"復元に失敗しました: {exc.message}")
+                else:
+                    if st.button("🗑️ 送信を取り消す", key=f"btn_cancel_{number}"):
+                        st.session_state[confirm_key] = True
+                        st.rerun()
+            elif canceled:
+                if st.button("↩️ 取り込み待ちに戻す", key=f"btn_reopen_{number}"):
+                    try:
+                        client = _create_client(config)
+                        client.reopen_memo_issue(int(number))
+                        _clear_issue_caches()
+                        st.session_state["last_sent_msg"] = f"メモ #{number} を取り込み待ちに戻しました。"
+                        st.rerun()
+                    except GitHubAPIError as exc:
+                        st.error(f"復元に失敗しました: {exc.message}")
 
-            if state == "closed" and not canceled and comments_count > 0:
-                if idx >= recent_threshold:
+        if state == "closed" and not canceled and comments_count > 0:
+            report_exp = st.expander(
+                f"#{number} のPC反映レポートを見る",
+                icon=":material/description:",
+                type="compact",
+                on_change="rerun",
+                key=f"report_exp_{number}",
+            )
+            if report_exp.open:
+                with report_exp:
                     try:
                         comments = fetch_issue_comments(config.github_repo, int(number), config.github_token)
                         if comments:
-                            latest_comment = str(comments[-1].get("body", "")).strip()
-                            with st.chat_message("assistant"):
-                                st.caption(f"PC側 Antigravity 反映レポート (#{number})")
-                                st.markdown(latest_comment)
+                            st.markdown(str(comments[-1].get("body", "")).strip())
+                        else:
+                            st.caption("反映レポートはありません。")
                     except GitHubAPIError:
-                        pass
-                else:
-                    report_key = f"load_report_{number}"
-                    if st.session_state.get(report_key, False):
-                        try:
-                            comments = fetch_issue_comments(config.github_repo, int(number), config.github_token)
-                            if comments:
-                                with st.chat_message("assistant"):
-                                    st.caption(f"PC側 Antigravity 反映レポート (#{number})")
-                                    st.markdown(str(comments[-1].get("body", "")).strip())
-                        except GitHubAPIError:
-                            pass
-                    else:
-                        if st.button(f"✅ #{number} のPC反映レポートを見る", key=f"btn_report_{number}"):
-                            st.session_state[report_key] = True
-                            st.rerun()
-
-    prompt = st.chat_input(
-        "音声入力・メモ・URL・写真を送信...",
-        key="memo_chat_input",
-        accept_file="multiple",
-        file_type=list(ALLOWED_IMAGE_EXTENSIONS),
-    )
-    if prompt is not None:
-        raw_text = prompt if isinstance(prompt, str) else str(getattr(prompt, "text", "") or "")
-        raw_files = [] if isinstance(prompt, str) else list(getattr(prompt, "files", []) or [])
-
-        try:
-            client = GitHubMemoClient(token=config.github_token, repo=config.github_repo)
-            uploaded_paths: list[str] = []
-            for uploaded in raw_files:
-                prepared_bytes, ext = prepare_image_for_upload(uploaded.getvalue(), uploaded.name)
-                upload_path = build_upload_image_path(ext)
-                client.upload_binary_file(
-                    path=upload_path,
-                    content_bytes=prepared_bytes,
-                    message=f"upload: {upload_path}",
-                    branch=MOBILE_UPLOADS_BRANCH,
-                )
-                uploaded_paths.append(upload_path)
-
-            title = build_issue_title(raw_text, selected_tags, image_count=len(uploaded_paths))
-            body = build_issue_body(
-                raw_text,
-                selected_tags,
-                image_paths=uploaded_paths,
-                image_branch=MOBILE_UPLOADS_BRANCH,
-            )
-            created = client.create_memo_issue(title=title, body=body)
-            optimistic = list(st.session_state.get("optimistic_issues", []))
-            optimistic.append(created)
-            st.session_state["optimistic_issues"] = optimistic
-            _clear_all_caches()
-            issue_num = created.get("number", "")
-            img_note = f"（写真 {len(uploaded_paths)}枚添付）" if uploaded_paths else ""
-            st.session_state["last_sent_msg"] = (
-                f"メモ #{issue_num} {img_note}を GitHub へ送信しました（PC で自動取込待ち）。"
-            )
-            st.rerun()
-        except ValueError as exc:
-            st.warning(str(exc))
-        except GitHubAPIError as exc:
-            st.error(f"送信に失敗しました: {exc.message}")
+                        st.caption("反映レポートを取得できませんでした。")
 
 
 def _build_stem_index(md_files: list[dict[str, str]]) -> dict[str, str]:
@@ -656,33 +691,58 @@ def _render_vault_viewer(config: AppConfig) -> None:
 
 def main() -> None:
     config = load_config()
-    _render_auth_gate(config)
+    _check_required_config(config)
     _render_sidebar(config)
 
     st.title("💬 Vault Chat Memo")
 
-    merged_issues, load_err = _load_merged_issues(config)
-    pending_issues = _get_pending_issues(merged_issues)
-    pending_count = count_pending_issues(merged_issues)
-    col_status, col_refresh = st.columns([3, 1], vertical_alignment="center")
-    with col_status:
-        if pending_count > 0:
-            st.warning(f"PC未取込のメモ：**{pending_count} 件**", icon=":material/schedule:")
-        else:
-            st.success("PC未取込のメモ：**0 件**", icon=":material/check_circle:")
-    with col_refresh:
-        if st.button("🔄 更新", key="top_refresh_btn", width="stretch"):
-            st.session_state.pop("optimistic_issues", None)
-            _clear_all_caches()
-            st.rerun()
-
-    _render_pending_bottom_bar(pending_issues)
-
+    status_slot = st.container()
     mode = _select_mode()
+    pending_bottom_slot = st.bottom.empty() if hasattr(st, "bottom") else st.empty()
 
     if mode == "💬 メモ送信":
-        _render_chat_mode(config, merged_issues, load_err)
+        if "last_sent_msg" in st.session_state:
+            st.success(st.session_state.pop("last_sent_msg"))
+
+        selected_tags = _select_tags()
+        prompt = st.chat_input(
+            "音声入力・メモ・URL・写真を送信...",
+            key="memo_chat_input",
+            accept_file="multiple",
+            file_type=list(ALLOWED_IMAGE_EXTENSIONS),
+        )
+        if prompt is not None:
+            _handle_chat_submit(config, prompt, selected_tags)
+
+        col_cap, col_hist = st.columns([2, 1], vertical_alignment="center")
+        with col_cap:
+            caption_slot = st.empty()
+        with col_hist:
+            show_ingested = st.toggle("取込済みも表示", value=False, key="show_ingested_issues")
+
+        show_canceled = bool(st.session_state.get("show_canceled_issues", False))
+        merged_issues, load_err = _load_issues(
+            config,
+            include_closed=(show_ingested or show_canceled),
+        )
+        pending_issues = _get_pending_issues(merged_issues)
+
+        _render_top_status(status_slot, len(pending_issues))
+        _render_pending_bottom_bar(pending_bottom_slot, pending_issues)
+        _render_chat_history(
+            config,
+            merged_issues,
+            load_err,
+            show_ingested=show_ingested,
+            show_canceled=show_canceled,
+            caption_slot=caption_slot,
+        )
     else:
+        merged_issues, _ = _load_issues(config, include_closed=False)
+        pending_issues = _get_pending_issues(merged_issues)
+
+        _render_top_status(status_slot, len(pending_issues))
+        _render_pending_bottom_bar(pending_bottom_slot, pending_issues)
         _render_vault_viewer(config)
 
 
